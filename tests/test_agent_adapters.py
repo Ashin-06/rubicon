@@ -103,8 +103,14 @@ def test_openai_budget_overrun_ends_the_run(monkeypatch):
     fake = types.ModuleType("agents")
     fake.FunctionTool = lambda **kw: types.SimpleNamespace(**kw)
     monkeypatch.setitem(sys.modules, "agents", fake)
-    monkeypatch.delitem(sys.modules, "rubicon_openai_agents", raising=False)
-    adapter = importlib.import_module("rubicon_openai_agents")
+    # the adapter imported against the fake SDK must not outlive this test: restore whatever was there
+    saved = sys.modules.pop("rubicon_openai_agents", None)
+    try:
+        adapter = importlib.import_module("rubicon_openai_agents")
+    finally:
+        sys.modules.pop("rubicon_openai_agents", None)
+        if saved is not None:
+            sys.modules["rubicon_openai_agents"] = saved
     world, reg = registry()
 
     async def go():
@@ -115,5 +121,4 @@ def test_openai_budget_overrun_ends_the_run(monkeypatch):
             await hold.on_invoke_tool(None, json.dumps({"flight": "AI2"}))
 
     asyncio.run(go())
-    monkeypatch.delitem(sys.modules, "rubicon_openai_agents")
     assert world["holds"] == []  # rolled back

@@ -965,6 +965,12 @@ def test_recover_never_touches_a_transaction_that_may_still_be():
     assert recover(path12, registry=odd, log=quiet)[0]["undone"] == ["part_a-1"]
 
 
+# In a Windows virtual environment sys.executable is a launcher that runs the real interpreter as a
+# child: killing it would leave the process whose pid the journal recorded alive. Children that are
+# killed and then checked for liveness need only rubicon (on sys.path), so start the real one.
+REAL_PYTHON = getattr(sys, "_base_executable", sys.executable)
+
+
 def test_in_another_process_that_is_alive_then_killed():
     # ...in another process that is alive, then killed
     path13 = os.path.join(tempfile.mkdtemp(), "rubicon.jsonl")
@@ -976,7 +982,7 @@ def test_in_another_process_that_is_alive_then_killed():
              "tx.call('part_a')\n"
              "print('ready', flush=True)\n"
              "time.sleep(60)\n")
-    worker = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True)
+    worker = subprocess.Popen([REAL_PYTHON, "-c", child], stdout=subprocess.PIPE, text=True)
     try:
         assert worker.stdout.readline().strip() == "ready"
         outage.update(calls=[])
@@ -1012,7 +1018,7 @@ def test_but_a_settled_transaction_that_owes_an_undo_is_retried():
              "tx.rollback()\n"
              "print('ready', flush=True)\n"
              "time.sleep(60)\n")
-    worker = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True)
+    worker = subprocess.Popen([REAL_PYTHON, "-c", child], stdout=subprocess.PIPE, text=True)
     try:
         assert worker.stdout.readline().strip() == "ready"
         owed.update(down=False, undone=[])
@@ -1046,7 +1052,7 @@ def test_a_standalone_call_whose_first_step_fails_leaves_nothing():
 
 def test_liveness_of_running_killed_and_zombie_processes():
     # liveness: running, killed, and (Linux) zombie processes
-    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    sleeper = subprocess.Popen([REAL_PYTHON, "-c", "import time; time.sleep(30)"])
     assert _pid_alive(sleeper.pid)
     sleeper.kill()
     if sys.platform.startswith("linux"):

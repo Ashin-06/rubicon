@@ -9,6 +9,9 @@
 - `rubicon_openai_agents` no longer hands `BudgetExceeded` back to the model as text. The
   transaction has already rolled back, so the error now ends the run instead of letting the
   block exit cleanly as if it had succeeded.
+- Tests: the BudgetExceeded adapter test no longer leaves an adapter built on a fake SDK in
+  `sys.modules` (it broke the example tests in some random orders), and the process-liveness tests
+  start the real interpreter, so they also pass inside a Windows virtual environment.
 
 ## 0.12.0 - 2026-11-23
 
