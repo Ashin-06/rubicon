@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.1 - 2026-12-01
 
 ### Fixed
 - A step with `retries` that called `checkpoint()` and then failed lost that try's undo: only
