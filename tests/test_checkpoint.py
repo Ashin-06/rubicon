@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from rubicon import (APPROVE_ALL, NOOP, FileJournal, PlanFailed, Transaction, arun, checkpoint,
+from rubicon import (APPROVE_ALL, FileJournal, PlanFailed, Transaction, arun, checkpoint,
                      dead_letters, recover, run, tool)
 
 ROOT = Path(__file__).resolve().parent.parent

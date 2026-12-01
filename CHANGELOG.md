@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- CI runs ruff and mypy on every push. Fixed the one type error they found (an unannotated list in plan ordering) and an unused test import.
+
 ## 0.12.1 - 2026-12-01
 
 ### Fixed

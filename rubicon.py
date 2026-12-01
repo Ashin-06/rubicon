@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import types
@@ -152,7 +153,7 @@ def _schema(fn) -> dict:
     target = fn
     while isinstance(target, functools.partial):
         target = target.func
-    if not inspect.isroutine(target) and callable(getattr(target, "__call__", None)):
+    if not inspect.isroutine(target) and callable(getattr(target, "__call__", None)):  # noqa: B004 - the method itself is needed
         target = target.__call__  # an object with __call__: its hints live on the method
     try:
         hints = typing.get_type_hints(target)
@@ -418,7 +419,7 @@ def _pid_alive(pid) -> bool:
     because treating a live transaction as crashed would undo work that is still in use."""
     if not isinstance(pid, int) or pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":  # same as os.name == "nt", but type checkers on other systems understand it
         import ctypes
         from ctypes import wintypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -669,7 +670,8 @@ def order(plan, registry=None) -> list[dict]:
         ts.prepare()
     except CycleError as e:
         raise ValueError(f"plan has a dependency cycle: {e.args[1]}") from e
-    out, ready = [], []
+    out: list = []
+    ready: list = []
     while ts.is_active():
         for i in ts.get_ready():
             heapq.heappush(ready, (not tools[by_id[i]["tool"]].reversible, pos[i], i))
@@ -1044,7 +1046,7 @@ class Transaction:
             async def guarded(*a, **k):
                 return await self.acall(name, *a, **k)
         else:
-            def guarded(*a, **k):
+            def guarded(*a, **k):  # type: ignore[misc]  # a sync twin of the async variant above
                 return self.call(name, *a, **k)
         guarded.__name__ = guarded.__qualname__ = name
         guarded.__doc__ = inspect.getdoc(t.fn)
@@ -1130,7 +1132,7 @@ async def arun(plan, registry=None, confirm=None, log=None, *, parallel=False, o
                 await _waves(tx, pre, deps, execute)
             except _StepFailed as e:
                 current = e.step
-                raise e.cause
+                raise e.cause  # noqa: B904 - re-raise the step's own error, not the wrapper
         else:
             for s in pre:
                 current = s["id"]
