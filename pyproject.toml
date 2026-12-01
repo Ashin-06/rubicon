@@ -63,3 +63,19 @@ timeout = 120  # a hung test fails with every thread's stack instead of stalling
 [tool.coverage.run]
 source = ["."]
 omit = ["tests/*", "demo.py", "examples/*"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+# E501: long messages read better unwrapped; E731: small key lambdas; B023: recover()'s closures run
+# inside the same loop iteration that defines them
+ignore = ["E501", "E731", "B023"]
+
+[tool.ruff.lint.per-file-ignores]
+"demo.py" = ["E402"]          # loads .env before importing the providers
+"tests/*" = ["B018"]          # `1 / 0` raises on purpose
+
+[tool.mypy]
+ignore_missing_imports = true

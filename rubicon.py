@@ -152,7 +152,7 @@ def _schema(fn) -> dict:
     target = fn
     while isinstance(target, functools.partial):
         target = target.func
-    if not inspect.isroutine(target) and callable(getattr(target, "__call__", None)):
+    if not inspect.isroutine(target) and callable(getattr(target, "__call__", None)):  # noqa: B004 - the method itself is needed
         target = target.__call__  # an object with __call__: its hints live on the method
     try:
         hints = typing.get_type_hints(target)
@@ -669,7 +669,8 @@ def order(plan, registry=None) -> list[dict]:
         ts.prepare()
     except CycleError as e:
         raise ValueError(f"plan has a dependency cycle: {e.args[1]}") from e
-    out, ready = [], []
+    out: list = []
+    ready: list = []
     while ts.is_active():
         for i in ts.get_ready():
             heapq.heappush(ready, (not tools[by_id[i]["tool"]].reversible, pos[i], i))
@@ -1130,7 +1131,7 @@ async def arun(plan, registry=None, confirm=None, log=None, *, parallel=False, o
                 await _waves(tx, pre, deps, execute)
             except _StepFailed as e:
                 current = e.step
-                raise e.cause
+                raise e.cause  # noqa: B904 - re-raise the step's own error, not the wrapper
         else:
             for s in pre:
                 current = s["id"]
