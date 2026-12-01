@@ -1,11 +1,11 @@
 # Changelog
 
-## 0.12.1 - 2026-12-01
+## Unreleased
 
 ### Changed
 - CI runs ruff and mypy on every push. Fixed the one type error they found (an unannotated list in plan ordering) and an unused test import.
 
-## Unreleased
+## 0.12.1 - 2026-12-01
 
 ### Fixed
 - A step with `retries` that called `checkpoint()` and then failed lost that try's undo: only
