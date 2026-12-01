@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import types
@@ -418,7 +419,7 @@ def _pid_alive(pid) -> bool:
     because treating a live transaction as crashed would undo work that is still in use."""
     if not isinstance(pid, int) or pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":  # same as os.name == "nt", but type checkers on other systems understand it
         import ctypes
         from ctypes import wintypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1045,7 +1046,7 @@ class Transaction:
             async def guarded(*a, **k):
                 return await self.acall(name, *a, **k)
         else:
-            def guarded(*a, **k):
+            def guarded(*a, **k):  # type: ignore[misc]  # a sync twin of the async variant above
                 return self.call(name, *a, **k)
         guarded.__name__ = guarded.__qualname__ = name
         guarded.__doc__ = inspect.getdoc(t.fn)
