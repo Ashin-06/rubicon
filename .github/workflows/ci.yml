@@ -49,7 +49,7 @@ jobs:
       - name: Ruff
         run: ruff check .
       - name: Mypy
-        run: mypy rubicon.py rubicon_llm.py rubicon_mcp.py rubicon_otel.py rubicon_langgraph.py rubicon_openai_agents.py rubicon_pydantic_ai.py
+        run: mypy rubicon.py rubicon_llm.py rubicon_mcp.py rubicon_otel.py rubicon_langgraph.py rubicon_openai_agents.py rubicon_pydantic_ai.py demo.py
 
   random-order:
     runs-on: ubuntu-latest

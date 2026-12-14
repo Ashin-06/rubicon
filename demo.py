@@ -10,7 +10,9 @@ Keys can live in a .env file next to this script (git-ignored).
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 env = Path(__file__).with_name(".env")
 if env.exists():
@@ -24,8 +26,8 @@ if env.exists():
 from rubicon import APPROVE_ALL, NOOP, PlanFailed, run, tool
 from rubicon_llm import ask_human, plan_with_claude, plan_with_gemini, plan_with_openai
 
-db = {"bookings": {"OLD1"}, "seats": {"AI101": 2, "AI202": 0}, "holds": [], "outbox": []}
-reg = {}
+db: dict[str, Any] = {"bookings": {"OLD1"}, "seats": {"AI101": 2, "AI202": 0}, "holds": [], "outbox": []}
+reg: dict = {}
 
 
 @tool(undo=NOOP, registry=reg)
@@ -83,7 +85,7 @@ def openai_planner(goal, client, registry):
 
 args = [a for a in sys.argv[1:] if a != "--yes"]
 provider = args[0] if args else "gemini"
-planners = {"gemini": plan_with_gemini, "claude": plan_with_claude, "openai": openai_planner}
+planners: dict[str, Callable] = {"gemini": plan_with_gemini, "claude": plan_with_claude, "openai": openai_planner}
 if provider not in planners:
     sys.exit(f"unknown provider {provider!r}; choose one of {sorted(planners)}")
 

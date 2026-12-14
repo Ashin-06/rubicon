@@ -506,9 +506,19 @@ class _Runner:
 
     def close(self):
         runner, self.runner = self.runner, None
-        if runner is not None:
-            with contextlib.suppress(Exception):
+        if runner is None:
+            return
+        with contextlib.suppress(Exception):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:  # no loop running here: shut down gracefully
                 runner.close()
+                return
+            # The GC dropped us inside another running loop, where run_until_complete would refuse
+            # and leak an un-awaited shutdown_asyncgens() coroutine: just close the loop.
+            loop = runner._loop
+            if loop is not None and not loop.is_running():
+                loop.close()
 
     __del__ = close
 
