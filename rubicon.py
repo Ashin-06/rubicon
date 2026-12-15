@@ -50,9 +50,9 @@ from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from typing import Callable
 
-__all__ = ["APPROVE_ALL", "BudgetExceeded", "adry_run", "dry_run", "FileJournal", "JournalBusy", "NOOP", "PlanFailed", "PostgresJournal",
-           "SQLiteJournal", "TOOLS", "Tool", "Transaction", "UNSET", "acknowledge", "arecover", "arun", "checkpoint", "compact", "dead_letters", "order",
-           "recover", "run", "tool", "tools_for_llm"]
+__all__ = ["APPROVE_ALL", "BudgetExceeded", "adry_run", "dry_run", "FileJournal", "JournalBusy", "NOOP", "OutcomeUnknown", "PlanFailed",
+           "PostgresJournal", "SQLiteJournal", "TOOLS", "Tool", "Transaction", "UNSET", "acknowledge", "arecover", "arun", "checkpoint", "compact", "dead_letters",
+           "idempotency_key", "order", "recover", "run", "tool", "tools_for_llm"]
 
 _logger = logging.getLogger("rubicon")
 
@@ -202,25 +202,46 @@ class PlanFailed(Exception):
     not_run      permanent steps that never ran
     undo_failed  steps whose undo failed even after retries: these need attention
     results      results of every step that ran
+    uncertain    steps that may or may not have happened (a timeout, an interruption, OutcomeUnknown)
+    kept         undoable steps left in place because an uncertain permanent step may rely on them
+    tx           the transaction's id in the journal, for acknowledge()
     """
 
-    def __init__(self, step, cause, undone, committed, undo_failed, results, not_run=()):
+    def __init__(self, step, cause, undone, committed, undo_failed, results, not_run=(), uncertain=(),
+                 kept=(), tx=None):
         self.step, self.cause, self.undone, self.committed = step, cause, undone, committed
         self.undo_failed, self.results, self.not_run = undo_failed, results, list(not_run)
+        self.uncertain, self.kept, self.tx = list(uncertain), list(kept), tx
         msg = f"step {step!r} failed: {cause!r}; undone={undone}; committed (cannot undo)={committed}"
         if self.not_run:
             msg += f"; not run={self.not_run}"
         if undo_failed:
             msg += f"; UNDO FAILED for {undo_failed}"
+        if self.uncertain:
+            msg += f"; OUTCOME UNKNOWN for {self.uncertain} (check by hand); kept={self.kept}"
         super().__init__(msg)
 
     def __reduce__(self):  # so it survives a process pool or a task queue
         return type(self), (self.step, self.cause, self.undone, self.committed, self.undo_failed,
-                            self.results, self.not_run)
+                            self.results, self.not_run, self.uncertain, self.kept, self.tx)
 
 
 class BudgetExceeded(RuntimeError):
     """A transaction made more tool calls, or ran longer, than its max_calls / max_seconds allow."""
+
+
+class OutcomeUnknown(Exception):
+    """Raise this from a tool that can't tell whether its action happened, for example when the
+    connection dropped after the request was sent. A timeout or an interruption counts as one too.
+
+    A permanent step like that is not treated as "never ran": the undoable steps it may rely on are
+    kept, and a person gets a dead letter. An undoable one is reported, and the rest is undone.
+    """
+
+
+def _in_doubt(e) -> bool:
+    """Whether a tool that ended with this error may have done its work anyway."""
+    return isinstance(e, (OutcomeUnknown, TimeoutError, asyncio.TimeoutError)) or not isinstance(e, Exception)
 
 
 class _StepFailed(Exception):
@@ -425,6 +446,23 @@ def checkpoint(value):
     record(value)
 
 
+_KEY = contextvars.ContextVar("rubicon_key", default=None)
+
+
+def idempotency_key() -> str:
+    """A key for the running step, to send along with a request to a service that accepts one.
+
+    It is the same for every retry of the step, so a service that remembers keys never acts twice. Inside an
+    undo it is a different key, the same for every attempt of that undo, including the ones
+    recover() makes after a crash. The key is "<transaction id>:<step id>" (":undo" is added for an
+    undo), so a person can build it from a dead letter and ask the service what happened.
+    """
+    key = _KEY.get()
+    if key is None:
+        raise RuntimeError("idempotency_key() can only be called while a Rubicon step or undo runs")
+    return key
+
+
 _HOST = socket.gethostname()
 _LIVE: set = set()  # ids of journaled transactions in this process that have steps not yet settled
 
@@ -470,8 +508,9 @@ def _pid_alive(pid) -> bool:
         return True
 
 
-async def _attempt(fn, args, kwargs, retries, timeout):
-    """Call with optional timeout (async only) and retries with exponential backoff."""
+async def _attempt(fn, args, kwargs, retries, timeout, on_error=None):
+    """Call with optional timeout (async only) and retries with exponential backoff. on_error(e)
+    sees the error of every try, interruptions included."""
     for n in range(retries + 1):
         is_async = False
         try:
@@ -481,8 +520,10 @@ async def _attempt(fn, args, kwargs, retries, timeout):
                 is_async = True
                 r = await (asyncio.wait_for(r, timeout) if timeout else r)
             return r
-        except Exception as e:
-            if n == retries or (isinstance(e, RuntimeError) and e.args == (_ASYNC_IN_SYNC,)):
+        except BaseException as e:
+            if on_error:
+                on_error(e)
+            if not isinstance(e, Exception) or n == retries or (isinstance(e, RuntimeError) and e.args == (_ASYNC_IN_SYNC,)):
                 raise
             if _DRIVING.get() and not is_async:
                 # sync code driving this directly inside someone else's event loop (tx.call):
@@ -490,6 +531,14 @@ async def _attempt(fn, args, kwargs, retries, timeout):
                 time.sleep(RETRY_DELAY * 2 ** n)
             else:  # everywhere else, never block the event loop
                 await asyncio.sleep(RETRY_DELAY * 2 ** n)
+
+
+async def _call_undo(t, tx_id, step, result, args):
+    token = _KEY.set(f"{tx_id}:{step}:undo")
+    try:
+        await _attempt(t.undo, (result, args) if _takes_args(t.undo) else (result,), {}, t.undo_retries, t.timeout)
+    finally:
+        _KEY.reset(token)
 
 
 def _takes_args(undo) -> bool:
@@ -749,7 +798,9 @@ class Transaction:
             tools = tx.wrap_all()                         # hand these to your agent framework
             ...                                           # commit on clean exit, rollback on error
 
-    After a rollback, tx.undone and tx.undo_failed say what happened.
+    After a rollback, tx.undone and tx.undo_failed say what happened. tx.uncertain lists steps that
+    may or may not have happened; if one of them is permanent, nothing is undone and tx.kept lists
+    the undoable steps left in place for a person to decide on.
 
     on_event(dict) receives structured events; journal="path.jsonl" writes a crash-safe log that
     recover() can use to undo an interrupted transaction after a restart.
@@ -768,6 +819,8 @@ class Transaction:
         self.pending = []  # permanent steps waiting for commit
         self.committed, self.results = [], {}
         self.undone, self.undo_failed = [], []
+        self.uncertain, self.kept = [], []  # steps that may have happened; steps kept because of one
+        self._stuck = self._closed = False  # a permanent step is in doubt; that stage is over
         self._journal, self._lock, self._counter = _as_journal(journal), threading.Lock(), 0
         self._began = self._dirty = False
         self._running = set()  # labels of steps currently executing
@@ -866,6 +919,12 @@ class Transaction:
             self._write("checkpoint", step=label, tool=name, args=_jsonable(view), result=_jsonable(value))
             saved[:] = [value]
 
+        doubts = []  # tries that may have done their work, with no checkpoint to undo them by
+
+        def failed_try(e):
+            if _in_doubt(e) and not saved:
+                doubts.append(e)
+
         stale, tries = [], [0]  # checkpoints of earlier tries that failed: each needs its own undo
 
         def attempt(*args, **kwargs):
@@ -877,22 +936,33 @@ class Transaction:
                 stale.append(rec)
             return t.fn(*args, **kwargs)
 
-        token = _CHECKPOINT.set(None if permanent else record)
+        token, key = _CHECKPOINT.set(None if permanent else record), _KEY.set(f"{self.id}:{label}")
         try:
-            r = await _attempt(attempt, a, k, t.retries, t.timeout)
+            r = await _attempt(attempt, a, k, t.retries, t.timeout, failed_try)
         except BaseException as e:
             self._running.discard(label)
             self.done.extend(stale)
             if saved:  # part of the step happened: roll it back like a finished step
                 self.done.append({"id": label, "tool": name, "args": view, "result": saved[0]})
+            unknown = bool(doubts) and t.undo is not NOOP  # a read leaves nothing behind either way
+            if unknown:
+                self.uncertain.append(label)
+                self._stuck = permanent
+                self._say(f"{label} may or may not have happened: {doubts[0]!r}")
             try:
-                self._write("step_failed", step=label, tool=name, error=repr(e))
+                if unknown:  # for a person, as recover() would report it had the process died here
+                    self._write("dead_letter", step=label, tool=name,
+                                kind="in_flight_permanent" if permanent else "uncertain",
+                                reason=f"it ended with {doubts[0]!r}; it may or may not have happened")
+                else:
+                    self._write("step_failed", step=label, tool=name, error=repr(e))
             except Exception as journal_error:  # the step's own error is what the caller must see
                 _complain(f"could not journal the failure of {label}: {journal_error!r}")
-            self._emit("step_failed", step=label, tool=name, error=repr(e))
+            self._emit("step_failed", step=label, tool=name, error=repr(e), uncertain=unknown)
             raise
         finally:
             _CHECKPOINT.reset(token)
+            _KEY.reset(key)
         for rec in stale:  # the step succeeded on a later try: what the failed tries left is garbage
             try:
                 await self._undo(rec)
@@ -934,15 +1004,15 @@ class Transaction:
         return preview
 
     async def _undo(self, rec):
-        t = self.tools[rec["tool"]]
-        args = (rec["result"], rec["args"]) if _takes_args(t.undo) else (rec["result"],)
-        await _attempt(t.undo, args, {}, t.undo_retries, t.timeout)
+        await _call_undo(self.tools[rec["tool"]], self.id, rec["id"], rec["result"], rec["args"])
 
     # -- public API
 
     async def acall(self, name, /, *args, **kwargs):
         """Call a tool through the transaction (async)."""
         t = self._tool(name)
+        if self._closed:  # the last stage waits for a person under its own id: start a separate one
+            self.id, self._closed = uuid.uuid4().hex, False
         try:
             self._spend()
         except BudgetExceeded as e:
@@ -973,8 +1043,11 @@ class Transaction:
     async def arollback(self):
         """Undo every undoable call since the last commit, in reverse order, and drop pending
         permanent steps. Keeps going if an undo fails or is interrupted; an interruption is
-        re-raised once everything has been tried."""
+        re-raised once everything has been tried. After a permanent step that may or may not have
+        happened, nothing is undone: see tx.uncertain and tx.kept."""
         self._rollbacks += 1
+        if self._stuck:
+            return self._keep()
         undone, failed, interrupted = [], [], None
 
         def journal(event, **data):
@@ -1010,6 +1083,21 @@ class Transaction:
             raise interrupted
         return undone, failed
 
+    def _keep(self):
+        """A permanent step may have happened. Undoing what it relies on could leave things worse, so
+        leave it all in place, exactly as recover() does after a crash, and close this stage. Its
+        dead letter is already journaled; once a person acknowledges it, recover() does the rest."""
+        kept = [rec["id"] for rec in self.done]
+        self.done.clear()
+        self.pending.clear()
+        self.kept += kept
+        self._say(f"kept {kept}: {self.uncertain[-1]} may have happened and may rely on them")
+        self._emit("tx_settled", status="uncertain", undo_failed=list(self.undo_failed))
+        self._stuck = self._began = self._dirty = False
+        self._closed = True
+        _LIVE.discard(self.id)
+        return [], []
+
     async def _gate(self, shown):
         """Fail closed: only a confirm that returns exactly True lets permanent steps run."""
         ids = [s["id"] for s in shown]
@@ -1029,8 +1117,10 @@ class Transaction:
 
     async def _fail(self, step, cause, not_run=()):
         self._emit("tx_failed", step=step, error=repr(cause), not_run=list(not_run))
+        tx = self.id
         undone, failed = await self.arollback()
-        return PlanFailed(step, cause, undone, list(self.committed), failed, dict(self.results), not_run)
+        return PlanFailed(step, cause, undone, list(self.committed), failed, dict(self.results),
+                          [s for s in not_run if s not in self.uncertain], self.uncertain, self.kept, tx)
 
     async def acommit(self):
         """Confirm and run pending permanent steps. Returns all results."""
@@ -1535,6 +1625,13 @@ def _lock_of(journal):
 
 # ---------------------------------------------------------------------------- crash recovery
 
+def _ends_stage(rec) -> bool:
+    """Whether a dead letter means its transaction's stage is over: written by recover(), which only
+    looks at transactions that don't run, or by a Transaction (those records name their pid) about a
+    permanent step. A live one may report an undoable step and carry on."""
+    return "pid" not in rec or rec.get("kind") == "in_flight_permanent"
+
+
 def _replay(records):
     """Rebuild each transaction's state from its journal records.
 
@@ -1583,8 +1680,8 @@ def _replay(records):
         elif event == "dead_letter":
             letters[(tx_id, step)] = {"tx": tx_id, "step": step, "kind": rec.get("kind"),
                                       "reason": rec.get("reason"), "time": rec.get("time")}
-            # only recover() writes these, and only for a transaction it found not running
-            tx["settled"] = True
+            if _ends_stage(rec):
+                tx["settled"] = True
             if rec.get("kind") == "uncertain":  # reported; nothing more recover() can do about it
                 tx["open"].pop(step, None)
         elif event == "undone":
@@ -1746,12 +1843,10 @@ async def arecover(journal, registry=None, log=None, *, on_dead_letter=None, inc
                     try:
                         if t is None or not t.reversible:
                             raise LookupError(f"tool {rec['tool']!r} is not registered as undoable")
-                        with_args = _takes_args(t.undo)
-                        if t.undo is not NOOP and (_has_mark(result) or (with_args and _has_mark(args))):
+                        if t.undo is not NOOP and (_has_mark(result) or (_takes_args(t.undo) and _has_mark(args))):
                             raise ValueError("the step's result or arguments weren't JSON-serializable, "
                                              "so they can't be replayed; undo it by hand")
-                        await _attempt(t.undo, (result, args) if with_args else (result,), {},
-                                       t.undo_retries, t.timeout)
+                        await _call_undo(t, tx_id, rec["step"], result, args)
                     except Exception as e:
                         report["undo_failed"].append(rec["step"])
                         j.append([_record("undo_failed", tx_id, step=rec["step"], error=repr(e))])
@@ -1803,8 +1898,8 @@ def recover(journal, registry=None, log=None, *, on_dead_letter=None, include_li
 def dead_letters(journal) -> list[dict]:
     """Steps that need a person, oldest first, each {"tx", "step", "kind", "reason", "time"}.
 
-    kind is "undo_failed" (an undo kept failing), "uncertain" (a crash during an undoable step)
-    or "in_flight_permanent" (a crash during a permanent step). Listed until a later successful
+    kind is "undo_failed" (an undo kept failing), "uncertain" (a crash, timeout or interruption
+    during an undoable step) or "in_flight_permanent" (the same during a permanent step). Listed until a later successful
     undo or acknowledge() resolves them. Run recover() first to record crash-related ones.
     """
     _, letters = _replay(_as_journal(journal).records())
@@ -1834,7 +1929,7 @@ def acknowledge(journal, tx, step=None, note=""):
     state, letters = _replay(records)
     state = state[tx]
     crash = max((i for i, r in enumerate(records) if r.get("event") == "dead_letter"
-                 and r.get("kind") in ("in_flight_permanent", "uncertain")), default=-1)
+                 and r.get("kind") in ("in_flight_permanent", "uncertain") and _ends_stage(r)), default=-1)
     steps = sorted({*(s for s, r in {**state["open"], **state["done"]}.items() if r["_pos"] < crash),
                     *(s for (t, s) in letters if t == tx and s not in state["owed"])})
     j.append([_record("resolved", tx, step=None, steps=steps, note=note)])

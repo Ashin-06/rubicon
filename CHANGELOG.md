@@ -2,11 +2,26 @@
 
 ## Unreleased
 
+## 0.13.0 - 2026-12-15
+
 ### Changed
+- A permanent step that timed out or was interrupted used to count as "never ran": the undoable
+  steps before it were undone, so a charge that did go through lost its seat. Such a step is now
+  `uncertain`. What it may rely on is kept, and with a journal a person gets an
+  `in_flight_permanent` dead letter, exactly as after a crash.
+- An undoable step that timed out or was cancelled midway (also by a failing parallel sibling)
+  was dropped silently. It is now listed as `uncertain`, with a dead letter, unless it recorded a
+  checkpoint or is read-only.
 - CI runs ruff and mypy on every push. Fixed the one type error they found (an unannotated list in plan ordering) and an unused test import.
 - The `langgraph` extra needs `langchain-core>=0.3.40`, which accepts a tool's own JSON Schema.
 
 ### Added
+- `OutcomeUnknown`: raise it from a tool that can't tell whether its action happened.
+  `PlanFailed` has `uncertain`, `kept` and `tx`; `Transaction` has `uncertain` and `kept`; events
+  and OpenTelemetry spans show the outcome too.
+- `rubicon_mcp` raises `OutcomeUnknown` when a call times out or loses its connection.
+- `idempotency_key()`: a key for the running step or undo that is the same for every retry, and
+  for an undo that `recover()` repeats after a crash.
 - `tools_for_llm()` (and so the planners) shows a tool's declared result schema as `returns`. MCP
   servers wrap a plain text result as `{"result": ...}`; a model that can't see that writes
   `"$step"` and the message goes out with a dictionary in it.
@@ -26,6 +41,10 @@
 - LangGraph: an MCP tool with argument names such as `user-id` reached the model without its
   arguments, and one without arguments showed a made-up `extra`. Tools with a schema of their own
   now use it as it is.
+- The planners' system prompt never said what a step's `after` lists, and smaller models read it
+  backwards and wrote plans with cycles. With `qwen2.5:7b` through `agent()`, completed runs of the
+  demo task went from 1 in 8 to 5 in 8, and none was rejected; the other 3 rolled back.
+- `demo.py` sends a rejected plan back to the model once, as `agent()` does.
 - README: several claims the code didn't support (when `max_seconds` is checked, "a message never
   goes out with a dumped dictionary", "the built-in journals cover one machine").
 

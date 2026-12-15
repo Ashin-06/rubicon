@@ -445,3 +445,9 @@ def test_a_misnamed_step_field_is_read_as_what_it_means_or():
                                                   "arguments": {"route": "y"}}]), reg)
     assert parse_plan(json.dumps([{"id": "s", "tool": "search", "args": {"route": "x"},
                                    "reason": "find flights first"}]), reg)  # notes are fine
+
+
+def test_the_system_prompt_says_what_after_lists():
+    # without this, small models read "after" backwards and write plans with dependency cycles
+    from rubicon_llm import SYSTEM
+    assert '"after" lists the ids of steps that must finish before that step starts' in SYSTEM

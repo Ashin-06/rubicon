@@ -59,13 +59,14 @@ SYSTEM = """You turn a goal into a plan of tool calls for an agent.
 Each tool is labelled reversible or not. The executor runs reversible steps first and permanent \
 steps last, dry-runs permanent steps before committing, and rolls back on failure, so you don't \
 need to order steps for safety. Focus on correctness: include every step the goal needs and no \
-others, and use "after" only for real ordering needs. Step ids must start with a letter and may \
-contain letters, digits, _ and - (for example "hold_seat" or "step1", never "1"). To use an \
+others. A step's "after" lists the ids of steps that must finish before that step starts; leave it \
+empty unless the order really matters, and never list the step itself. Step ids must start with a \
+letter and may contain only letters, digits, _ and - (for example "hold_seat" or "step1", never "1"). To use an \
 earlier step's result, write "$<step id>": as a whole argument value it passes the raw result, \
 inside text it inserts it as text, and "$<step id>.<key>" picks one field of a result that is an \
 object. A tool's "returns", when given, is the schema of its result. args_json must be a JSON \
 object, encoded as a string, using exactly the parameter names in the tool's schema and every \
-required one. Respond with JSON only."""
+required one (for example "{\\"flight\\": \\"AI101\\"}"). Respond with JSON only."""
 
 
 def _registry(registry):
