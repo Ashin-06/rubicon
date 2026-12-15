@@ -153,7 +153,7 @@ async def register_mcp(session, *, prefix="", trust_readonly=False, undo=None, c
         except (ValueError, RecursionError):  # not JSON, or nested too deeply to read: the call
             return text  # still succeeded, so its result must not look like a failure
 
-    def proxy(name, description, schema):
+    def proxy(name, description, schema, returns):
         sig = _signature(schema)
         validate = _validator(schema, prefix + name) if sig is None else None
 
@@ -173,7 +173,7 @@ async def register_mcp(session, *, prefix="", trust_readonly=False, undo=None, c
             return await call(name, **args)
 
         fn.__name__ = fn.__qualname__ = prefix + name
-        fn.__doc__, fn.input_schema = description, schema
+        fn.__doc__, fn.input_schema, fn.output_schema = description, schema, returns
         if sig is None:
             fn.validate_args = validate  # order() runs it, so a bad plan is refused before it starts
         else:
@@ -199,6 +199,7 @@ async def register_mcp(session, *, prefix="", trust_readonly=False, undo=None, c
         readonly = bool(ann and _field(ann, "read_only_hint", "readOnlyHint")
                         and not _field(ann, "destructive_hint", "destructiveHint"))
         u = undo.get(t.name) or (NOOP if readonly and trust_readonly else None)
-        fn = proxy(t.name, t.description, _field(t, "input_schema", "inputSchema"))
+        fn = proxy(t.name, t.description, _field(t, "input_schema", "inputSchema"),
+                   _field(t, "output_schema", "outputSchema"))
         reg[prefix + t.name] = Tool(fn, u, checks.get(t.name))
     return call

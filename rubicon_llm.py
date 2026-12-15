@@ -51,6 +51,10 @@ class PlanRejected(ValueError):
         super().__init__(message)
         self.text = text
 
+    def __reduce__(self):  # so it survives a process pool or a task queue
+        return type(self), (str(self), self.text)
+
+
 SYSTEM = """You turn a goal into a plan of tool calls for an agent.
 Each tool is labelled reversible or not. The executor runs reversible steps first and permanent \
 steps last, dry-runs permanent steps before committing, and rolls back on failure, so you don't \
@@ -59,8 +63,9 @@ others, and use "after" only for real ordering needs. Step ids must start with a
 contain letters, digits, _ and - (for example "hold_seat" or "step1", never "1"). To use an \
 earlier step's result, write "$<step id>": as a whole argument value it passes the raw result, \
 inside text it inserts it as text, and "$<step id>.<key>" picks one field of a result that is an \
-object. args_json must be a JSON object, encoded as a string, using exactly the parameter names \
-in the tool's schema and every required one. Respond with JSON only."""
+object. A tool's "returns", when given, is the schema of its result. args_json must be a JSON \
+object, encoded as a string, using exactly the parameter names in the tool's schema and every \
+required one. Respond with JSON only."""
 
 
 def _registry(registry):
