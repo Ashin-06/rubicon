@@ -403,3 +403,19 @@ def test_models_see_the_result_schema_a_tool_declares():
     asyncio.run(register_mcp(FakeServer([declared, silent]), registry=reg))
     described = {t["name"]: t for t in tools_for_llm(reg)}
     assert described["a"]["returns"] == returns and "returns" not in described["b"]
+
+
+@pytest.mark.parametrize("code,unknown", [(-32000, True), (-32001, True), (408, True), (-32602, False)])
+def test_a_call_that_got_no_answer_may_have_happened(code, unknown):
+    class SdkError(Exception):  # McpError (1.x) and MCPError (2.x) both carry .error.code
+        error = NS(code=code)
+
+    class Silent(FakeServer):
+        async def call_tool(self, name, args):
+            raise SdkError("no answer")
+
+    reg = {}
+    asyncio.run(register_mcp(Silent([spec("pay", {"type": "object"})]), registry=reg))
+    with pytest.raises(PlanFailed) as e:
+        asyncio.run(arun([{"id": "p", "tool": "pay"}], reg, APPROVE_ALL, lambda m: None))
+    assert (e.value.uncertain, e.value.not_run) == ((["p"], []) if unknown else ([], ["p"]))

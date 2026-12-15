@@ -25,11 +25,13 @@ import json
 import keyword
 import typing
 
-from rubicon import NOOP, TOOLS, UNSET, Tool
+from rubicon import NOOP, TOOLS, UNSET, OutcomeUnknown, Tool
 
 __all__ = ["list_all_tools", "register_mcp"]
 
 _MAX_PAGES = 1000
+# the SDK's codes for "the request was sent and no answer came": connection closed, and a timeout (2.x, 1.x)
+_NO_ANSWER = (-32000, -32001, 408)
 _PY_TYPES = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list, "object": dict}
 
 
@@ -136,7 +138,12 @@ async def register_mcp(session, *, prefix="", trust_readonly=False, undo=None, c
     reg = TOOLS if registry is None else registry
 
     async def call(name, /, **args):
-        r = await session.call_tool(name, args)
+        try:
+            r = await session.call_tool(name, args)
+        except Exception as e:
+            if getattr(getattr(e, "error", None), "code", None) in _NO_ANSWER:
+                raise OutcomeUnknown(f"{name}: {e}") from e
+            raise
         content = r.content or []
         text = "\n".join(c.text for c in content if getattr(c, "text", None) is not None)
         structured = _field(r, "structured_content", "structuredContent")

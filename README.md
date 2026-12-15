@@ -42,6 +42,7 @@ The core is one file with no dependencies beyond the Python standard library.
 - [Quick start](#quick-start)
 - [Words used here](#words-used-here)
 - [What happens when something fails](#what-happens-when-something-fails)
+- [When nobody knows whether a step happened](#when-nobody-knows-whether-a-step-happened)
 - [Two ways to use it](#two-ways-to-use-it)
 - [Preview a plan, and budgets](#preview-a-plan-and-budgets)
 - [Plan format](#plan-format)
@@ -233,7 +234,8 @@ Answer `n` and the held seat is released: `{'AI101': 1} {'OLD1'}`. Set `seats = 
 | A step before any permanent action | Undoes every step that ran, newest first |
 | A check, or the confirmation is declined | The same: nothing permanent has happened, so everything is undone |
 | A permanent step, after another permanent step already ran | Keeps the steps the earlier permanent step relied on, undoes only the ones after it, lists the permanent steps that never ran |
-| Ctrl+C or task cancellation | Undoes what it can, then lets the interruption through |
+| A permanent step that may or may not have happened (a timeout, a lost reply, an interruption) | Undoes nothing that step may rely on, and [reports it](#when-nobody-knows-whether-a-step-happened) |
+| Ctrl+C or task cancellation before that | Undoes what it can, then lets the interruption through |
 | An undo itself | Retries it, reports it in `PlanFailed.undo_failed`, keeps unwinding |
 
 After anything starts, every failure raises `PlanFailed` with:
@@ -247,11 +249,53 @@ After anything starts, every failure raises `PlanFailed` with:
 | `not_run` | Permanent steps that never ran |
 | `undo_failed` | Steps whose undo failed: these need a person (see [dead letters](#dead-letters)) |
 | `results` | Results of every step that ran |
+| `uncertain` | Steps that may or may not have happened |
+| `kept` | Undoable steps left in place because an uncertain permanent step may rely on them |
+| `tx` | The transaction's id in the journal, for `acknowledge()` |
 
 For example, with a plan of `hold` (hold seat AI101), `cancel` (cancel booking OLD1) and `mail`
 (send the confirmation): if `mail` fails, OLD1 is already gone, so releasing the AI101 seat
 would leave the user with no flight at all. Rubicon keeps the seat, reports
 `committed=["cancel"]` and `not_run=["mail"]`, and you can retry the email.
+
+### When nobody knows whether a step happened
+
+A payment request times out. Was the card charged? Releasing the seat could leave the customer
+charged with no seat, so Rubicon doesn't guess. A step counts as uncertain when it ends with:
+
+- `TimeoutError`, from `timeout=` or raised by the tool;
+- an interruption: Ctrl+C or a cancelled task;
+- `OutcomeUnknown`, which your tool raises when it can't tell. Many HTTP clients have timeout
+  errors of their own, so translate them:
+
+```python
+from rubicon import OutcomeUnknown, idempotency_key, tool
+
+@tool(registry=billing)
+def pay(amount: int) -> str:
+    try:
+        return gateway.charge(amount, idempotency_key=idempotency_key())
+    except gateway.ReadTimeout as e:       # sent, but no reply
+        raise OutcomeUnknown(str(e)) from e
+```
+
+| The uncertain step is | What Rubicon does |
+|---|---|
+| permanent | Keeps the undoable steps since the last commit (`kept`), runs nothing more, and records an `in_flight_permanent` dead letter |
+| undoable | Undoes every other step, and records an `uncertain` dead letter. With a [checkpoint](#checkpoints-undo-a-step-that-never-finished) it is undone like any other step |
+| read-only | Nothing to report: it is an ordinary failure |
+
+This is what `recover()` does after a crash, and it ends the same way: check with the service,
+then `acknowledge()` the step if it never happened (the next `recover()` undoes what was kept), or
+the whole transaction if it did. See [dead letters](#dead-letters). Without a journal there is no
+dead letter: act on `PlanFailed.uncertain` and `kept`, or after an interruption on `tx.uncertain`
+and `tx.kept` of a `Transaction`. If an agent carries on with the same `Transaction`, the kept
+steps still belong to the failed stage, so it must not build on them.
+
+`idempotency_key()` gives the running step a key for services that accept one. Every retry of the
+step sends the same key, so it can't act twice. Inside an undo it returns a key for that undo, the
+same one when `recover()` repeats it after a crash. The key is `<transaction id>:<step id>` (plus
+`:undo`), so you can build it from a dead letter's `tx` and `step` and look the request up.
 
 ## Two ways to use it
 
@@ -375,7 +419,7 @@ from rubicon import tool
     undo_retries=2,     # extra attempts for the undo, with backoff (the default)
     timeout=30,         # seconds per attempt; async functions only
 )
-def put_file(path: str, content: str) -> str: ...
+async def put_file(path: str, content: str) -> str: ...
 
 def preview_cancel(ref):
     booking = find(ref)                      # raise to block the commit
@@ -389,7 +433,8 @@ def cancel_booking(ref: str): ...
   well as its result, for tools that only return `"ok"`. A second parameter with a default,
   such as `undo(result, force=False)`, is left alone.
 - Make every undo idempotent. If the process dies after an undo but before it is journaled,
-  `recover()` runs it again; the same is true of any compensation-based system.
+  `recover()` runs it again; the same is true of any compensation-based system. If the service
+  accepts idempotency keys, pass it `idempotency_key()`.
 - A check receives the tool's arguments (with defaults filled in), limited to the parameters it
   declares, so `def must_exist(ref)` works for `def cancel(ref, reason="user")`.
 - `confirm(steps)` receives a list with each permanent step's `id`, `tool`, resolved `args` and
@@ -447,6 +492,8 @@ labels each tool:
   servers.
 - A tool's declared result schema is shown to the model as `returns`. Current servers wrap a plain
   result, so a tool that returns text gives `{"result": "..."}`: refer to it as `"$step.result"`.
+- A call that times out or loses its connection raises `OutcomeUnknown`, because the server may have
+  [done the work](#when-nobody-knows-whether-a-step-happened).
 - Text results that are JSON are parsed; `"NaN"` and `"Infinity"` stay text. Images and other
   non-text content are returned instead of dropped. An error result raises with the server's
   message.
@@ -673,12 +720,12 @@ acknowledge(journal, letter["tx"], letter["step"], note="fixed by hand")
 acknowledge(journal, letter["tx"], note="the payment went through")
 ```
 
-- `kind` is `"undo_failed"`, `"uncertain"` (a crash during an undoable step) or
-  `"in_flight_permanent"` (a crash during a permanent step).
+- `kind` is `"undo_failed"`, `"uncertain"` (a crash, timeout or interruption during an undoable
+  step) or `"in_flight_permanent"` (the same during a permanent step).
 - `on_dead_letter` (sync or async) is called once for each dead letter, including those a rollback
   in `run()` or a `Transaction` recorded itself, the next time `recover()` runs with it. If it
   raises, the next `recover()` calls it again.
-- For a crash during a permanent step: if the step did not happen, acknowledge just that step,
+- For a permanent step in doubt: if the step did not happen, acknowledge just that step,
   and the next `recover()` undoes the steps it was keeping. If it did happen, acknowledge the
   whole transaction, which settles what recovery kept and found in flight.
 - Acknowledging a whole transaction never settles undos still owed from an earlier rollback
@@ -722,7 +769,8 @@ run(plan, log=print)           # progress messages somewhere other than logging
   `step_failed`, `check_passed`, `gate_confirmed`, `gate_declined`, `step_committed`,
   `step_undone`, `undo_failed`, `tx_failed` (with the failing step, the error and what did not
   run) and `tx_settled` (status `committed`, `rolled_back` or `step_failed`, once per
-  commit or rollback). Forward them to your logger, or to OpenTelemetry with `rubicon_otel`.
+  commit or rollback; `uncertain` when a permanent step may or may not have happened). A
+  `step_failed` event says whether the step is `uncertain`. Forward them to your logger, or to OpenTelemetry with `rubicon_otel`.
 - If an `on_event` or `log` callback raises, the error is logged as a warning and execution
   carries on unchanged.
 - The library logs to the standard `logging` module under the name `"rubicon"`: progress at
@@ -730,8 +778,8 @@ run(plan, log=print)           # progress messages somewhere other than logging
 - `parallel=True` runs undoable steps in waves of steps that don't depend on each other. If one
   fails, or the run is cancelled or interrupted, the rest of the wave is stopped first and then
   everything completed is undone, so no step can finish after the rollback. Permanent steps
-  always run one at a time, in order. A step cancelled mid-flight never recorded a result, so it is
-  not undone: run only steps that are safe to cancel (local or idempotent work) in parallel.
+  always run one at a time, in order. A step cancelled mid-flight never returned a result, so it
+  can't be undone: it is reported as `uncertain`. A step that calls `checkpoint()` is undone.
 
 ## OpenTelemetry
 
@@ -819,8 +867,10 @@ python demo.py claude --yes    # approve the permanent steps unattended (APPROVE
 | `order(plan, registry=None)` | Validate a plan and return the order it would run in. Raises `ValueError`. |
 | `dry_run(plan, registry=None)`, `adry_run(...)` | What `run()` would do, with nothing executed: order, point of no return, and the known permanent checks. |
 | `BudgetExceeded` | Raised when `max_calls` or `max_seconds` is used up, after rolling back. |
-| `Transaction(registry=None, confirm=None, log=None, *, on_event=None, journal=None, max_calls=None, max_seconds=None)` | Guard an agent loop. Methods: `call`/`acall`, `commit`/`acommit`, `rollback`/`arollback`, `wrap(name)`, `wrap_all()` (a list). Attributes: `id`, `results`, `committed`, `undone`, `undo_failed`. A sync or async context manager. |
-| `PlanFailed` | Raised after rollback. Attributes: `step`, `cause`, `undone`, `committed`, `not_run`, `undo_failed`, `results`. |
+| `Transaction(registry=None, confirm=None, log=None, *, on_event=None, journal=None, max_calls=None, max_seconds=None)` | Guard an agent loop. Methods: `call`/`acall`, `commit`/`acommit`, `rollback`/`arollback`, `wrap(name)`, `wrap_all()` (a list). Attributes: `id`, `results`, `committed`, `undone`, `undo_failed`, `uncertain`, `kept`. A sync or async context manager. |
+| `PlanFailed` | Raised after rollback. Attributes: `step`, `cause`, `undone`, `committed`, `not_run`, `undo_failed`, `results`, `uncertain`, `kept`, `tx`. |
+| `OutcomeUnknown` | Raise it from a tool that can't tell whether its action happened. |
+| `idempotency_key()` | Inside a step or an undo: a key that is the same for every attempt, for services that accept one. |
 | `checkpoint(value)` | Inside an undoable tool: from now on, undo this step with `value` even if it never finishes. |
 | `recover(journal, registry=None, log=None, *, on_dead_letter=None, include_live=False)`, `arecover(...)` | Undo what crashes left unfinished, leaving running transactions alone. Returns one report per transaction it worked on. |
 | `dead_letters(journal)` | Steps that need a person, oldest first. |
@@ -880,8 +930,11 @@ Rubicon around the tool calls an agent makes.
   releasing a hold or deleting a draft. Make it idempotent.
 - If a permanent step needs another permanent step's output, its check can only run right before
   it, after the point of no return. Split the plan if that matters.
-- With `parallel=True`, a step cancelled mid-flight because a sibling failed is not undone (it
-  never reported a result). Keep undoable tools atomic.
+- A step that is cancelled or times out midway is reported as `uncertain`, not undone, unless it
+  recorded a checkpoint. With `parallel=True` that includes the siblings of a step that failed.
+- Rubicon can only tell that an outcome is unknown from a `TimeoutError`, an interruption or
+  `OutcomeUnknown`. Any other error from a permanent tool means it did not happen, so raise
+  `OutcomeUnknown` when that isn't certain.
 - `timeout=` covers async functions only. A sync tool or undo that hangs can't be interrupted;
   give remote calls their own timeouts, or make them async.
 - Functions without an inspectable signature (some built-ins) can't have their arguments checked
@@ -911,12 +964,13 @@ To report a vulnerability, see [SECURITY.md](https://github.com/Ashin-06/rubicon
 | `PlanFailed` at step `"confirm"` with no confirm passed | Permanent steps need a `confirm=` that returns `True`. Pass `confirm=APPROVE_ALL` to run them unattended. |
 | `agent()` always declines | `ask_human` answers no when there is no terminal (CI, some IDE runners). Pass `confirm=`. |
 | `JournalBusy` | Another `recover()` or `compact()` holds the journal's lock, or a writer waited more than 30 seconds. Retry later. |
-| An undo ran twice | The process died after the undo but before it was journaled, and `recover()` ran it again. Make undos idempotent. |
+| An undo ran twice | The process died after the undo but before it was journaled, and `recover()` ran it again. Make undos idempotent, for example with `idempotency_key()`. |
+| A hold was not released after a failure | A permanent step timed out or was interrupted, so it may rely on the hold. See `PlanFailed.uncertain` and [this section](#when-nobody-knows-whether-a-step-happened). |
 | `recover()` returns nothing for a crashed run | Its process id is still alive on this machine (or was reused), or it belongs to another machine. Pass `include_live=True` once you know it is gone. |
 
 ## Testing
 
-The suite has 260 pytest tests with 91% line coverage, grouped by feature under
+The suite has 301 pytest tests with 91% line coverage, grouped by feature under
 `tests/`. No API keys or network are needed. The PostgreSQL tests are skipped unless
 `RUBICON_PG_DSN` points at a database (`RUBICON_FUZZ_PG` sets their fuzz count, default 100).
 Rollback correctness under injected failures:
@@ -943,6 +997,7 @@ pytest tests/test_confirm.py   # one area: the fail-closed confirmation gate
 |---|---|
 | `tests/test_core.py` | ordering, checks, the gate, rollback, `Transaction`, journals, recovery, dead letters, compaction |
 | `tests/test_reliability.py` | failures found by trying to break the runner, one test each |
+| `tests/test_unknown_outcome.py` | timeouts, lost replies and interruptions mid-step, and idempotency keys |
 | `tests/test_confirm.py` | missing, raising, truthy-but-not-`True` and async-failing confirms never run a permanent step |
 | `tests/test_sync_loop.py` | sync calls reuse one event loop per thread, stay fast and still unwind on Ctrl+C |
 | `tests/test_otel.py` | OpenTelemetry spans, checked with the in-memory exporter |
@@ -962,7 +1017,8 @@ with `pytest-randomly`. The Gemini planner tests skip when the `gemini` extra is
 
 `tests/test_fuzz.py` adds randomised invariant tests. They generate random plans and agent loops
 with tool failures, failing checks, declined confirmations, undo outages, parallel runs and
-process deaths at every possible point, including in the middle of a recovery. Some scenarios
+process deaths at every possible point, including in the middle of a recovery, and tools that lose
+track of whether their action happened. Some scenarios
 have another worker run `recover()`, `compact()` and `acknowledge()` on the same journal while a
 transaction is running, including in the middle of an undo. After each one, a simulated operator
 resolves the dead letters and recovery runs until done. Then the tests check the rules that must

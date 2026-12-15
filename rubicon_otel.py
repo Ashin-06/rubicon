@@ -12,7 +12,7 @@ Each transaction (each stage of a Transaction that commits in stages) becomes a
     rubicon.undo <tool>      an undo that ran or failed
     rubicon.failure          the step that failed, the error, and what did not run
 
-Spans carry rubicon.* attributes; failures set the span status to ERROR. Needs
+A step that may or may not have happened has the outcome "unknown". Spans carry rubicon.* attributes; failures set the span status to ERROR. Needs
 opentelemetry-api (`pip install "rubicon-agents[otel]"`) and an SDK configured by the
 application. Without an SDK the spans are no-ops.
 """
@@ -76,7 +76,7 @@ class _Tracing:
                 if span is None:
                     span = self._child(f"rubicon.step {event['tool']}", event, _attrs(event, "step", "tool"))
                 span.set_attributes(_attrs(event, "duration_ms"))
-                span.set_attribute("rubicon.outcome", kind[len("step_"):])
+                span.set_attribute("rubicon.outcome", "unknown" if event.get("uncertain") else kind[len("step_"):])
                 if kind == "step_failed":
                     span.set_status(Status(StatusCode.ERROR, event.get("error")))
                 span.end(end_time=at)
@@ -101,7 +101,9 @@ class _Tracing:
                 span = self.tx.pop(event["tx"], None)
                 if span is not None:
                     span.set_attributes(_attrs(event, "status", "undo_failed"))
-                    if event.get("undo_failed"):
+                    if event["status"] == "uncertain":
+                        span.set_status(Status(StatusCode.ERROR, "a permanent step may or may not have happened"))
+                    elif event.get("undo_failed"):
                         span.set_status(Status(StatusCode.ERROR, "an undo is still owed"))
                     span.end(end_time=at)
 

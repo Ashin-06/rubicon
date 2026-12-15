@@ -23,8 +23,8 @@ if env.exists():
             if v:  # a blank "KEY=" line from .env.example must not hide a key set elsewhere
                 os.environ.setdefault(k.strip(), v)
 
-from rubicon import APPROVE_ALL, NOOP, PlanFailed, run, tool
-from rubicon_llm import ask_human, plan_with_claude, plan_with_gemini, plan_with_openai
+from rubicon import APPROVE_ALL, NOOP, PlanFailed, tool
+from rubicon_llm import agent, ask_human, plan_with_claude, plan_with_gemini, plan_with_openai
 
 db: dict[str, Any] = {"bookings": {"OLD1"}, "seats": {"AI101": 2, "AI202": 0}, "holds": [], "outbox": []}
 reg: dict = {}
@@ -89,17 +89,21 @@ planners: dict[str, Callable] = {"gemini": plan_with_gemini, "claude": plan_with
 if provider not in planners:
     sys.exit(f"unknown provider {provider!r}; choose one of {sorted(planners)}")
 
+
+
+def planner(goal, client, registry):
+    plan = planners[provider](goal, client, registry)
+    print("Plan:\n" + json.dumps(plan, indent=1))
+    return plan
+
+
 goal = "Move my BLR-DEL booking OLD1 to flight AI101 and email me@example.com to confirm."
-try:
-    plan = planners[provider](goal, None, reg)
-except Exception as e:  # quota, network, refusal, a plan that stayed invalid...
-    sys.exit(f"the {provider} planner failed: {type(e).__name__}: {str(e)[:300]}")
-print("Plan:\n" + json.dumps(plan, indent=1))
 try:
     # ask_human asks on the terminal; pass --yes to approve unattended (confirm=APPROVE_ALL)
     confirm = APPROVE_ALL if "--yes" in sys.argv else ask_human
-    results = run(plan, registry=reg, confirm=confirm, log=print)
-    print("results:", results)
+    print("results:", agent(goal, planner, registry=reg, confirm=confirm, log=print))
 except PlanFailed as e:
     print("rolled back:", e)
+except Exception as e:  # quota, network, refusal, a plan that stayed invalid...
+    sys.exit(f"the {provider} planner failed: {type(e).__name__}: {str(e)[:300]}")
 print("final state:", db)

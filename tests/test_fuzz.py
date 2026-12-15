@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from rubicon import (  # noqa: E402
-    _LIVE, checkpoint, PlanFailed, Transaction, acknowledge, arun, compact, dead_letters, recover, run, tool)
+    _LIVE, checkpoint, OutcomeUnknown, PlanFailed, Transaction, acknowledge, arun, compact, dead_letters, recover, run, tool)
 
 COUNT = int(os.environ.get("RUBICON_FUZZ", "400"))
 SEED = int(os.environ.get("RUBICON_FUZZ_SEED", "0"))
@@ -35,6 +35,10 @@ class Boom(Exception):
     """An ordinary failure."""
 
 
+class Unsure(Boom, OutcomeUnknown):
+    """The tool can't tell whether its action happened."""
+
+
 class World:
     """What the tools act on, with injected failures and a record of every effect."""
 
@@ -45,13 +49,16 @@ class World:
         self.violations = []
         self.dead = False
         self.fail_tool, self.fail_check, self.fail_undo = set(), set(), set()
+        self.unsure = {}  # key -> whether the effect really happened before the tool lost track of it
+        self.kept = set()  # left in place by a stage in doubt: a person decides, not a later stage
         self.maintenance = False  # True while "another process" runs recover/compact/acknowledge
         self.owed = set()  # keys whose in-process undo was attempted and failed
         self.finals = set()  # effects made final: in place when a commit returned or a permanent step happened
         self.interleave = None  # run once from inside another process's undo: the live worker acts
 
     def make_final(self):
-        self.finals |= self.items - self.owed
+        # an unsure undoable step is never final: a person checks it and cleans it up
+        self.finals |= self.items - self.owed - self.unsure.keys() - self.kept
 
     def registry(self):
         reg = {}
@@ -63,9 +70,12 @@ class World:
                 raise Boom(f"{key} failed")
             if key in self.ever:
                 self.violations.append(f"{key} ran twice")
-            self.items.add(key)
-            self.ever.add(key)
-            self.timeline.append(("u", key))
+            if self.unsure.get(key, True):
+                self.items.add(key)
+                self.ever.add(key)
+                self.timeline.append(("u", key))
+            if key in self.unsure:
+                raise Unsure(key)
             return {"key": key}
 
         def apply_checkpointed(key):
@@ -106,8 +116,11 @@ class World:
                 raise Boom(f"{key} failed")
             if any(k == key for kind, k in self.timeline if kind == "p"):
                 self.violations.append(f"permanent {key} ran twice")
-            self.timeline.append(("p", key))
-            self.make_final()  # what is in place now is relied on by a permanent step
+            if self.unsure.get(key, True):
+                self.timeline.append(("p", key))
+                self.make_final()  # what is in place now is relied on by a permanent step
+            if key in self.unsure:
+                raise Unsure(key)
             return "ok"
 
         def check(key):
@@ -293,6 +306,7 @@ def scenario_crash(rng):
     reg = world.registry()
     plan = make_plan(rng)
     inject(rng, world, plan)
+    world.unsure = {s["id"]: rng.random() < 0.5 for s in plan if s["tool"] != "uc" and rng.random() < 0.08}
     journal = CrashJournal(world, writes_until_crash=rng.randint(0, 30), die_in_permanent=0.3)
     completed = False
     try:
@@ -303,7 +317,7 @@ def scenario_crash(rng):
     check_order_problems = []
     check_order(world, plan, check_order_problems)
     last_p = len(world.timeline) if completed else world.last_permanent()
-    keep = {k for i, (kind, k) in enumerate(world.timeline) if kind == "u" and i < last_p}
+    keep = {k for i, (kind, k) in enumerate(world.timeline) if kind == "u" and i < last_p} - world.unsure.keys()
 
     # restart; recovery itself may die partway, and undos may keep failing for a while
     journal.restart(writes_until_crash=rng.randint(0, 12) if rng.random() < 0.4 else -1)
@@ -391,6 +405,8 @@ def scenario_transaction(rng):
                 labels[f"{name}-{i + 1}"] = key  # Transaction labels calls "<tool>-<n>"
                 if rng.random() < 0.1:
                     world.fail_tool.add(key)
+                elif name != "uc" and rng.random() < 0.1:
+                    world.unsure[key] = rng.random() < 0.5
                 if rng.random() < 0.1:
                     world.fail_check.add(key)
                 if rng.random() < (0.4 if harsh else 0.15):
@@ -403,8 +419,8 @@ def scenario_transaction(rng):
                     try:
                         tx.commit()
                         world.make_final()
-                    except PlanFailed:
-                        pass  # declined or failed: rolled back, and the agent carries on
+                    except PlanFailed:  # declined or failed: rolled back, and the agent carries on
+                        world.kept |= {labels[step] for step in tx.kept}
                 if rng.random() < 0.08:
                     raise Boom("the agent crashed")
         completed = True
