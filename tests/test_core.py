@@ -230,7 +230,7 @@ def crash_run(dies_in, journal_path):
 released = []
 after_crash = {}
 tool(lambda flight: None, name="hold", undo=lambda r: released.append(r), registry=after_crash)
-tool(lambda: None, name="probe", undo=NOOP, registry=after_crash)
+tool(lambda: None, name="probe", undo=lambda r: None, registry=after_crash)
 tool(lambda ref: None, name="cancel", registry=after_crash)
 
 
@@ -686,7 +686,7 @@ def test_a_check_only_receives_the_parameters_it_asks_for():
 def test_journal_marks_only_unserializable_values():
     # journal: only the values that can't be serialized are marked
     assert _jsonable({"a": 1, "o": object, 2: [object]}) == {
-        "a": 1, "o": {_MARK: repr(object)}, "2": [{_MARK: repr(object)}]}
+        "__pairs__": [["a", 1], ["o", {_MARK: repr(object)}], [2, [{_MARK: repr(object)}]]]}
 
 
 def test_recovery_journals_each_undo_so_it_can_be_re_run_without():
@@ -1035,7 +1035,7 @@ def test_a_crashed_transaction_whose_last_open_items_are():
     crash_run("probe", path19)
     hold_down = {}
     tool(lambda flight: None, name="hold", undo=lambda r: 1 / 0, undo_retries=0, registry=hold_down)
-    tool(lambda: None, name="probe", undo=NOOP, registry=hold_down)
+    tool(lambda: None, name="probe", undo=lambda r: None, registry=hold_down)
     tool(lambda ref: None, name="cancel", registry=hold_down)
     rep = recover(path19, registry=hold_down, log=quiet)[0]  # "h" undo fails, "p" uncertain
     acknowledge(path19, rep["tx"], "h")
@@ -1313,7 +1313,7 @@ def test_an_uncertain_step_is_reported_once_even_while_another():
     # --- an uncertain step is reported once, even while another undo keeps failing ---
     down_registry = {}
     tool(lambda flight: None, name="hold", undo=lambda r: 1 / 0, undo_retries=0, registry=down_registry)
-    tool(lambda: None, name="probe", undo=NOOP, registry=down_registry)
+    tool(lambda: None, name="probe", undo=lambda r: None, registry=down_registry)
     tool(lambda ref: None, name="cancel", registry=down_registry)
     path16 = os.path.join(tempfile.mkdtemp(), "rubicon.jsonl")
     crash_run("probe", path16)

@@ -125,7 +125,8 @@ pip install -e .
 ```
 
 The package is called `rubicon-agents`; you import it as `rubicon` (plus `rubicon_llm`,
-`rubicon_mcp`, `rubicon_otel` and `rubicon_langgraph`). The core needs nothing else. Optional extras add the integrations:
+`rubicon_mcp`, `rubicon_otel`, `rubicon_langgraph`, `rubicon_openai_agents` and
+`rubicon_pydantic_ai`). The core needs nothing else. Optional extras add the integrations:
 
 | Extra | Adds | For |
 |---|---|---|
@@ -320,8 +321,12 @@ run(plan, registry, confirm=ask_human, max_calls=20, max_seconds=120)
 - `max_calls` counts tool calls (undoable ones and scheduled permanent ones). `run()` rejects a longer
   plan before anything runs; a `Transaction` raises `BudgetExceeded` on the call that goes over, after
   rolling back.
-- `max_seconds` is measured from the start of the transaction. It is checked before each undoable step
-  and before the point of no return, never during a commit: once permanent steps start, they finish.
+- A `Transaction` that went over its budget can't commit: if the agent framework swallowed the
+  error, `commit()` (or leaving the `with` block) raises `BudgetExceeded` again instead of
+  looking like a success.
+- `max_seconds` is measured from the start of the transaction. It is checked before every call, and in
+  `run()` also before the point of no return, never during a commit: once permanent steps start, they
+  finish.
 
 ## Plan format
 
@@ -351,7 +356,8 @@ References let a step use an earlier step's result:
   or a number, the rest is kept as text: with `file = {"name": "report"}`, `"$file.name.txt"`
   becomes `"report.txt"`.
 - A key or index that doesn't exist, or a path into an object that isn't a dict or list, fails
-  the step, so a message never goes out with a dumped dictionary or object in it.
+  the step instead of sending a message with the wrong text in it. `"$hold"` inside text does
+  insert a whole dictionary as text, so name the field you mean.
 - References work inside nested lists and objects and add a dependency automatically.
 - Only real step ids count, and ids can't start with a digit, so `"$50"` stays money. This also
   means a misspelt reference such as `"$hodl.flight"` is sent as ordinary text; Rubicon logs a
@@ -439,6 +445,8 @@ labels each tool:
   twice is refused, so no tool ends up with the wrong label.
 - Tool lists are fetched across all pages. `prefix=` namespaces tools when you register several
   servers.
+- A tool's declared result schema is shown to the model as `returns`. Current servers wrap a plain
+  result, so a tool that returns text gives `{"result": "..."}`: refer to it as `"$step.result"`.
 - Text results that are JSON are parsed; `"NaN"` and `"Infinity"` stay text. Images and other
   non-text content are returned instead of dropped. An error result raises with the server's
   message.
@@ -467,7 +475,9 @@ print(guard.results or guard.failure)
 ```
 
 The interrupt's value is `{"rubicon": "confirm", "steps": [...]}`, with each step's id, tool,
-resolved arguments and check preview. Any resume value other than `True` rolls back. The
+resolved arguments and check preview. Any resume value other than `True` rolls back. `Guard` also takes
+`journal=`, `on_event=`, `max_calls=` and `max_seconds=`; a run that went over its budget ends
+with a `BudgetExceeded` in `guard.failure`. The
 `Transaction` lives in the process that runs the graph, so resume there.
 [`examples/langgraph_agent.py`](https://github.com/Ashin-06/rubicon/blob/main/examples/langgraph_agent.py)
 runs offline with a stub model: `python examples/langgraph_agent.py` (or `--no` to decline).
@@ -583,8 +593,9 @@ How recovery decides:
 - Recovery journals each undo as it happens, so if recovery itself is interrupted, running it
   again never undoes anything twice.
 - Values that aren't JSON-serializable are marked in the journal. A step whose undo would need
-  such a value is reported in `undo_failed` instead of being replayed wrongly. A read-only step
-  needs nothing, so its result can be anything.
+  such a value is reported in `undo_failed` instead of being replayed wrongly. Tuples come back
+  as lists. A read-only step needs nothing, so its result can be anything, and a crash in the
+  middle of one is not reported.
 - A `Transaction` that commits in stages is covered too: a crash in a later stage undoes only
   that stage.
 
@@ -664,8 +675,9 @@ acknowledge(journal, letter["tx"], note="the payment went through")
 
 - `kind` is `"undo_failed"`, `"uncertain"` (a crash during an undoable step) or
   `"in_flight_permanent"` (a crash during a permanent step).
-- `on_dead_letter` is called once for each dead letter, including those a rollback in `run()` or
-  a `Transaction` recorded itself, the next time `recover()` runs with it.
+- `on_dead_letter` (sync or async) is called once for each dead letter, including those a rollback
+  in `run()` or a `Transaction` recorded itself, the next time `recover()` runs with it. If it
+  raises, the next `recover()` calls it again.
 - For a crash during a permanent step: if the step did not happen, acknowledge just that step,
   and the next `recover()` undoes the steps it was keeping. If it did happen, acknowledge the
   whole transaction, which settles what recovery kept and found in flight.
@@ -816,7 +828,7 @@ python demo.py claude --yes    # approve the permanent steps unattended (APPROVE
 | `compact(journal)` | Remove settled transactions; returns how many. |
 | `FileJournal(path)`, `SQLiteJournal(path)`, `PostgresJournal(conninfo, table=...)` | Built-in journals. `journal=` also accepts a path or your own object. |
 | `JournalBusy` | Raised when another process holds the journal's lock. |
-| `tools_for_llm(registry=None)` | Tools as `{name, description, reversible, parameters}`, with JSON Schema parameters. |
+| `tools_for_llm(registry=None)` | Tools as `{name, description, reversible, parameters}`, with JSON Schema parameters, plus `returns` for tools that declare a result schema (MCP). |
 | `Tool` | A registered tool (`fn`, `undo`, `check`, `retries`, `undo_retries`, `timeout`, `reversible`). |
 | `TOOLS` | The default registry. |
 
@@ -876,10 +888,12 @@ Rubicon around the tool calls an agent makes.
   before the run.
 - Without `journal=`, rollback happens in-process only, and a hard kill between steps can't be
   unwound. With it, run `recover()` on startup and alert on dead letters.
-- The built-in journals cover one machine. Across machines, use a shared store through your own
-  journal object, with a `lock()` that works across machines if more than one of them may run
-  `recover()`. `recover()` only checks process liveness on its own machine, so it skips other
+- `FileJournal` and `SQLiteJournal` cover one machine. Across machines, use `PostgresJournal` or
+  your own journal object, with a `lock()` that works across machines if more than one of them may
+  run `recover()`. `recover()` only checks process liveness on its own machine, so it skips other
   machines' transactions unless you pass `include_live=True`.
+- Results are passed on as they are, not copied. A later step (or your agent loop) that changes a
+  result in place changes what the undo receives.
 - Liveness is checked by process id. If the operating system reuses a crashed process's id for a
   new process, that transaction is skipped until the new process exits: a delay, never a wrong
   undo.
@@ -928,6 +942,7 @@ pytest tests/test_confirm.py   # one area: the fail-closed confirmation gate
 | File | Covers |
 |---|---|
 | `tests/test_core.py` | ordering, checks, the gate, rollback, `Transaction`, journals, recovery, dead letters, compaction |
+| `tests/test_reliability.py` | failures found by trying to break the runner, one test each |
 | `tests/test_confirm.py` | missing, raising, truthy-but-not-`True` and async-failing confirms never run a permanent step |
 | `tests/test_sync_loop.py` | sync calls reuse one event loop per thread, stay fast and still unwind on Ctrl+C |
 | `tests/test_otel.py` | OpenTelemetry spans, checked with the in-memory exporter |
@@ -980,8 +995,10 @@ rubicon_mcp.py    MCP adapter
 rubicon_llm.py    Gemini, Claude and OpenAI-compatible planners, plus bring-your-own-model helpers
 rubicon_otel.py   OpenTelemetry spans and events
 rubicon_langgraph.py  LangGraph guard for tool nodes
+rubicon_openai_agents.py  OpenAI Agents SDK tools
+rubicon_pydantic_ai.py    PydanticAI tools
 demo.py           live demo with fake travel tools
-examples/         LangGraph example and the MCP agent demo
+examples/         LangGraph, OpenAI Agents SDK and PydanticAI examples, and the MCP agent demo
 tools/            rollback_benchmark.py (results in docs/BENCHMARK.md)
 tests/            pytest suite, including the randomised invariant tests
 ```

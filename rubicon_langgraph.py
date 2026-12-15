@@ -11,7 +11,8 @@ confirmation gate as a human-in-the-loop interrupt.
 
 The interrupt's value is {"rubicon": "confirm", "steps": [...]}, each step with its id, tool,
 resolved args and check preview, as a confirm function would see them. After the commit node,
-guard.results holds the results, or guard.failure the PlanFailed of a declined or failed commit.
+guard.results holds the results, or guard.failure the PlanFailed of a declined or failed commit (or
+the BudgetExceeded of a run that went over max_calls or max_seconds).
 
 The Transaction lives in this process, so resume the graph in the same process. If the graph
 fails before the commit node, call guard.rollback(), or use the guard as a context manager.
@@ -24,7 +25,7 @@ import inspect
 from langchain_core.tools import StructuredTool
 from langgraph.types import interrupt
 
-from rubicon import PlanFailed, Transaction
+from rubicon import BudgetExceeded, PlanFailed, Transaction
 
 __all__ = ["Guard"]
 
@@ -32,10 +33,10 @@ __all__ = ["Guard"]
 class Guard:
     """One Transaction for one graph run, exposed as LangGraph tools and a commit node."""
 
-    def __init__(self, registry=None, log=None, *, on_event=None, journal=None):
+    def __init__(self, registry=None, log=None, *, on_event=None, journal=None, max_calls=None, max_seconds=None):
         self._approved = None
         self.tx = Transaction(registry, confirm=lambda steps: self._approved is True, log=log,
-                              on_event=on_event, journal=journal)
+                              on_event=on_event, journal=journal, max_calls=max_calls, max_seconds=max_seconds)
         self.results, self.failure = None, None
 
     def tools(self):
@@ -46,7 +47,10 @@ class Guard:
             guarded = self.tx.wrap(name)
             description = inspect.getdoc(self.tx.tools[name].fn) or name
             kind = "coroutine" if inspect.iscoroutinefunction(guarded) else "func"
-            out.append(StructuredTool.from_function(**{kind: guarded}, name=name, description=description))
+            # an MCP tool brings its own schema: its signature can't show names like "user-id"
+            schema = getattr(guarded, "input_schema", None)
+            out.append(StructuredTool.from_function(**{kind: guarded}, name=name, description=description,
+                                                    **({"args_schema": schema} if schema else {})))
         return out
 
     def _ask(self):
@@ -59,7 +63,7 @@ class Guard:
         self._ask()
         try:
             self.results = self.tx.commit()
-        except PlanFailed as e:
+        except (PlanFailed, BudgetExceeded) as e:  # over budget: ToolNode told the model, not the caller
             self.failure = e
         return {}
 
@@ -69,7 +73,7 @@ class Guard:
         self._ask()
         try:
             self.results = await self.tx.acommit()
-        except PlanFailed as e:
+        except (PlanFailed, BudgetExceeded) as e:
             self.failure = e
         return {}
 

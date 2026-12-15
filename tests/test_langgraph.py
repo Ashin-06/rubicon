@@ -136,3 +136,37 @@ def test_reused_guard_forgets_the_previous_failure():
     g.failure = RuntimeError("last turn")
     with g:
         assert g.failure is None
+
+
+def test_a_tool_with_its_own_schema_shows_it_and_gets_every_argument():
+    import asyncio
+
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from rubicon import NOOP, tool
+    from rubicon_langgraph import Guard
+
+    async def fn(**args):
+        return args
+
+    # as rubicon_mcp registers a tool whose names can't be Python parameters
+    fn.input_schema = {"type": "object", "properties": {"user-id": {"type": "string"}}, "required": ["user-id"]}
+    reg = {}
+    tool(fn, undo=NOOP, name="lookup", registry=reg)
+    (lookup,) = Guard(reg, log=lambda m: None).tools()
+    shown = convert_to_openai_tool(lookup)["function"]["parameters"]
+    assert list(shown["properties"]) == ["user-id"]
+    assert asyncio.run(lookup.ainvoke({"user-id": "u1"})) == {"user-id": "u1"}
+
+
+def test_a_guard_over_its_budget_reports_a_failure():
+    from rubicon import BudgetExceeded, tool
+    from rubicon_langgraph import Guard
+    reg, world = {}, []
+    tool(lambda: world.append(1), undo=lambda r: world.pop(), name="step", registry=reg)
+    g = Guard(reg, log=lambda m: None, max_calls=1)
+    g.tx.call("step")
+    with pytest.raises(BudgetExceeded):  # ToolNode(handle_tool_errors=True) hands this to the model
+        g.tx.call("step")
+    g.commit_node({})
+    assert isinstance(g.failure, BudgetExceeded) and g.results is None and world == []

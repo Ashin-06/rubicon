@@ -4,6 +4,30 @@
 
 ### Changed
 - CI runs ruff and mypy on every push. Fixed the one type error they found (an unannotated list in plan ordering) and an unused test import.
+- The `langgraph` extra needs `langchain-core>=0.3.40`, which accepts a tool's own JSON Schema.
+
+### Added
+- `tools_for_llm()` (and so the planners) shows a tool's declared result schema as `returns`. MCP
+  servers wrap a plain text result as `{"result": ...}`; a model that can't see that writes
+  `"$step"` and the message goes out with a dictionary in it.
+- `rubicon_langgraph.Guard` takes `max_calls` and `max_seconds`.
+
+### Fixed
+- A negative `retries` or `undo_retries` skipped the call and still reported the step as done (or
+  undone). `Tool` now refuses it, and a negative `timeout`.
+- An agent framework that swallowed `BudgetExceeded` could leave a `Transaction` cleanly, as if the
+  rolled-back work had been committed. `commit()` now raises it again.
+- `on_dead_letter`: a letter whose callback raised was never reported again, and an async callback
+  was never awaited. Failed callbacks are repeated by the next `recover()`, and async ones work.
+- Dicts with keys that aren't strings went through the journal with their keys turned into
+  strings, so `recover()` called the undo with the wrong value. The keys are now restored.
+- A crash in the middle of a read-only step no longer creates an `uncertain` dead letter.
+- `PlanFailed` and `PlanRejected` can be pickled, so they survive process pools and task queues.
+- LangGraph: an MCP tool with argument names such as `user-id` reached the model without its
+  arguments, and one without arguments showed a made-up `extra`. Tools with a schema of their own
+  now use it as it is.
+- README: several claims the code didn't support (when `max_seconds` is checked, "a message never
+  goes out with a dumped dictionary", "the built-in journals cover one machine").
 
 ## 0.12.1 - 2026-12-01
 

@@ -87,6 +87,14 @@ class Tool:
     undo_retries: int = 2  # extra attempts for undo, so a network blip doesn't strand a step
     timeout: float | None = None  # seconds per attempt, applies to async functions
 
+    def __post_init__(self):
+        # a negative count would skip the call entirely and still report the step as done (or undone)
+        for field in ("retries", "undo_retries"):
+            if not isinstance(getattr(self, field), int) or getattr(self, field) < 0:
+                raise ValueError(f"{field} must be a whole number of at least 0, got {getattr(self, field)!r}")
+        if self.timeout is not None and not self.timeout >= 0:
+            raise ValueError(f"timeout must be a number of seconds, got {self.timeout!r}")
+
     @property
     def reversible(self) -> bool:
         return self.undo is not None
@@ -175,10 +183,13 @@ def _schema(fn) -> dict:
 
 
 def tools_for_llm(registry=None) -> list[dict]:
-    """Registered tools with description, JSON Schema parameters and reversibility."""
+    """Registered tools with description, JSON Schema parameters and reversibility, plus "returns",
+    the JSON Schema of the result, for tools that declare one (`fn.output_schema`, as MCP tools do)."""
     reg = TOOLS if registry is None else registry
     return [{"name": n, "description": inspect.getdoc(t.fn) or "", "reversible": t.reversible,
-             "parameters": _schema(t.fn)} for n, t in reg.items()]
+             "parameters": _schema(t.fn),
+             **({"returns": returns} if (returns := getattr(t.fn, "output_schema", None)) else {})}
+            for n, t in reg.items()]
 
 
 # ---------------------------------------------------------------------------- errors
@@ -202,6 +213,10 @@ class PlanFailed(Exception):
         if undo_failed:
             msg += f"; UNDO FAILED for {undo_failed}"
         super().__init__(msg)
+
+    def __reduce__(self):  # so it survives a process pool or a task queue
+        return type(self), (self.step, self.cause, self.undone, self.committed, self.undo_failed,
+                            self.results, self.not_run)
 
 
 class BudgetExceeded(RuntimeError):
@@ -575,6 +590,7 @@ _ASYNC_IN_SYNC = ("an async tool, check, undo or confirm can't run from sync cod
 
 
 _MARK = "__unserializable__"
+_PAIRS = "__pairs__"  # a dict with keys that aren't strings, as [[key, value], ...]: JSON would turn 1 into "1"
 
 
 def _complain(message):
@@ -598,13 +614,16 @@ def _jsonable(value, depth=0):
     if depth == 0:
         try:
             json.dumps(value)
-            return value  # the common case: already JSON, one pass
+            if not _any_dict(value, lambda d: not all(isinstance(k, str) for k in d)):
+                return value  # the common case: already JSON
         except (TypeError, ValueError, RecursionError):
             pass  # something inside isn't: mark just those parts below
     if depth > 100:
         return _mark(value)
     if isinstance(value, dict):
-        return {k if isinstance(k, str) else str(k): _jsonable(v, depth + 1) for k, v in value.items()}
+        if all(isinstance(k, str) for k in value):
+            return {k: _jsonable(v, depth + 1) for k, v in value.items()}
+        return {_PAIRS: [[_jsonable(k, depth + 1), _jsonable(v, depth + 1)] for k, v in value.items()]}
     if isinstance(value, (list, tuple)):
         return [_jsonable(v, depth + 1) for v in value]
     try:
@@ -614,17 +633,36 @@ def _jsonable(value, depth=0):
         return _mark(value)
 
 
-def _has_mark(value) -> bool:
+def _any_dict(value, test) -> bool:
+    """Whether any dict inside a JSON-like value passes the test."""
     stack = [value]  # a loop, not recursion: a journaled value may be nested thousands deep
     while stack:
         v = stack.pop()
         if isinstance(v, dict):
-            if _MARK in v:
+            if test(v):
                 return True
             stack.extend(v.values())
-        elif isinstance(v, list):
+        elif isinstance(v, (list, tuple)):
             stack.extend(v)
     return False
+
+
+def _has_mark(value) -> bool:
+    return _any_dict(value, lambda d: _MARK in d)
+
+
+def _from_journal(value):
+    """A journaled value with its non-string dict keys restored (see _PAIRS)."""
+    if not _any_dict(value, lambda d: _PAIRS in d):
+        return value
+
+    def restore(v):
+        if isinstance(v, dict):
+            if list(v) == [_PAIRS]:
+                return {tuple(k) if isinstance(k, list) else k: restore(x) for k, x in v[_PAIRS]}
+            return {k: restore(x) for k, x in v.items()}
+        return [restore(x) for x in v] if isinstance(v, list) else v
+    return restore(value)
 
 
 # ---------------------------------------------------------------------------- planning
@@ -723,6 +761,7 @@ class Transaction:
         # budgets for a looping agent: going over rolls back (calls count undoable and scheduled ones)
         self.max_calls, self.max_seconds = max_calls, max_seconds
         self._calls, self._started = 0, time.monotonic()
+        self._exceeded = None  # the BudgetExceeded that rolled this transaction back
         self.confirm, self.log, self.on_event = confirm, log or _logger.info, on_event
         self.id = uuid.uuid4().hex
         self.done = []  # undoable calls since the last commit, in completion order
@@ -906,7 +945,8 @@ class Transaction:
         t = self._tool(name)
         try:
             self._spend()
-        except BudgetExceeded:
+        except BudgetExceeded as e:
+            self._exceeded = e
             self._say(f"budget used up at {name}; rolling back")
             await self.arollback()
             raise
@@ -994,6 +1034,9 @@ class Transaction:
 
     async def acommit(self):
         """Confirm and run pending permanent steps. Returns all results."""
+        if self._exceeded:  # the agent loop swallowed it: a rolled-back run must not end as a success
+            await self.arollback()
+            raise self._exceeded
         steps, current = list(self.pending), "confirm"
         shown = [{key: s[key] for key in ("id", "tool", "args", "preview")} for s in steps]
         try:
@@ -1338,9 +1381,9 @@ class FileJournal:
 class SQLiteJournal:
     """Journal in a SQLite database (WAL mode, synchronous=FULL), standard library only.
 
-    Safe for many threads and processes on one machine. For several machines, implement the same
-    small interface on a shared store: append(records) and records(), plus optionally lock()
-    (a context manager held during recovery) and drop(tx_ids) (for compaction).
+    Safe for many threads and processes on one machine. For several machines, use PostgresJournal,
+    or implement the same small interface on a shared store: append(records) and records(), plus
+    optionally lock() (a context manager held during recovery) and drop(tx_ids) (for compaction).
     """
 
     def __init__(self, path):
@@ -1632,17 +1675,21 @@ async def arecover(journal, registry=None, log=None, *, on_dead_letter=None, inc
     tools = TOOLS if registry is None else registry
     j = _as_journal(journal)
     say = log or _logger.warning
-    def notify(letter):
+
+    async def notify(letter):
         # Each dead letter reaches the callback once, whoever recorded it (a rollback in a
         # Transaction or run() records its own). Called before "notified" is written, so a crash
-        # in between means a second call, never a missed one.
+        # in between means a second call, never a missed one; so does a callback that raises.
         if not on_dead_letter or letter.get("_notified"):
             return
-        letter["_notified"] = True
         try:
-            on_dead_letter({k: v for k, v in letter.items() if k != "_notified"})
+            r = on_dead_letter({k: v for k, v in letter.items() if k != "_notified"})
+            if inspect.isawaitable(r):
+                await r
         except Exception as e:
-            _complain(f"on_dead_letter callback failed: {e!r}")
+            _complain(f"on_dead_letter callback failed, so the next recover() calls it again: {e!r}")
+            return
+        letter["_notified"] = True
         j.append([_record("notified", letter["tx"], step=letter["step"])])
 
     with _lock_of(j):
@@ -1663,7 +1710,7 @@ async def arecover(journal, registry=None, log=None, *, on_dead_letter=None, inc
                         del txs[t]  # compacted away meanwhile: settled
                 letters.update({key: v for key, v in fresh_letters.items() if key[0] in mine})
         for letter in sorted(letters.values(), key=lambda letter: letter.get("time") or 0):
-            notify(letter)
+            await notify(letter)
         reports = []
         for tx_id, tx in txs.items():
             if tx["finished"] and not tx["owed"]:
@@ -1673,17 +1720,18 @@ async def arecover(journal, registry=None, log=None, *, on_dead_letter=None, inc
                              tx_id, tx["begin"].get("pid"), tx["begin"].get("host"))
                 continue
 
-            def dead_letter(step, kind, reason, write=True):
+            async def dead_letter(step, kind, reason, write=True):
                 if (tx_id, step) in letters:
                     return  # already recorded and reported on an earlier run
                 letter = {"tx": tx_id, "step": step, "kind": kind, "reason": reason, "time": time.time()}
                 if write:
                     j.append([_record("dead_letter", tx_id, step=step, kind=kind, reason=reason)])
                 letters[(tx_id, step)] = letter
-                notify(letter)
+                await notify(letter)
 
             in_flight = [s for s, r in tx["open"].items() if r.get("permanent")]
-            uncertain = [s for s, r in tx["open"].items() if not r.get("permanent")]
+            uncertain = [s for s, r in tx["open"].items() if not r.get("permanent")
+                         and getattr(tools.get(r.get("tool")), "undo", None) is not NOOP]  # a read left nothing behind
             newest_first = lambda recs: sorted(recs, key=lambda r: r["_pos"], reverse=True)
             if not (in_flight or uncertain or tx["done"] or tx["owed"]):  # nothing to do: close quietly
                 j.append([_record("finished", tx_id, status="recovered")])
@@ -1694,7 +1742,7 @@ async def arecover(journal, registry=None, log=None, *, on_dead_letter=None, inc
             async def undo_all(recs):
                 for rec in recs:
                     t = tools.get(rec["tool"])
-                    result, args = rec.get("result"), rec.get("args", {})
+                    result, args = _from_journal(rec.get("result")), _from_journal(rec.get("args", {}))
                     try:
                         if t is None or not t.reversible:
                             raise LookupError(f"tool {rec['tool']!r} is not registered as undoable")
@@ -1707,7 +1755,7 @@ async def arecover(journal, registry=None, log=None, *, on_dead_letter=None, inc
                     except Exception as e:
                         report["undo_failed"].append(rec["step"])
                         j.append([_record("undo_failed", tx_id, step=rec["step"], error=repr(e))])
-                        dead_letter(rec["step"], "undo_failed", repr(e), write=False)
+                        await dead_letter(rec["step"], "undo_failed", repr(e), write=False)
                         say(f"recover: undo of {rec['step']} failed: {e!r}")
                         continue
                     report["undone"].append(rec["step"])
@@ -1724,13 +1772,13 @@ async def arecover(journal, registry=None, log=None, *, on_dead_letter=None, inc
                     f"or may not have happened, so {report['kept']} were kept. Check by hand, then "
                     f"call acknowledge().")
                 for s in in_flight:
-                    dead_letter(s, "in_flight_permanent", "the process stopped while this permanent step "
+                    await dead_letter(s, "in_flight_permanent", "the process stopped while this permanent step "
                                 "was running; it may or may not have happened")
                 await undo_all(newest_first(tx["owed"].values()))
                 reports.append(report)
                 continue
             for s in uncertain:
-                dead_letter(s, "uncertain", "the process stopped while this undoable step was running; "
+                await dead_letter(s, "uncertain", "the process stopped while this undoable step was running; "
                             "it may have happened and can't be undone automatically")
             if uncertain:
                 say(f"recover: step(s) {uncertain} of {tx_id} started but never reported a result; "
@@ -1796,7 +1844,7 @@ def compact(journal) -> int:
     """Remove settled transactions from the journal so it doesn't grow forever.
 
     Keeps every transaction that is unfinished, owes an undo or has an unresolved dead letter.
-    Returns how many transactions were removed. Needs a journal with drop(tx_ids); both built-in
+    Returns how many transactions were removed. Needs a journal with drop(tx_ids); the built-in
     journals have one.
     """
     j = _as_journal(journal)

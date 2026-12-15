@@ -392,3 +392,14 @@ def test_a_server_that_hands_out_new_cursors_forever_is_stopped():
             return NS(tools=[], nextCursor=f"c{self.n}")
 
     expect(RuntimeError, lambda: asyncio.run(list_all_tools(Endless())))
+
+
+def test_models_see_the_result_schema_a_tool_declares():
+    # MCP servers wrap a plain string as {"result": ...}: without the schema a model writes "$a", not "$a.result"
+    returns = {"type": "object", "properties": {"result": {"type": "string"}}}
+    declared, silent = spec("a", {"type": "object"}), spec("b", {"type": "object"})
+    declared.outputSchema = returns
+    reg = {}
+    asyncio.run(register_mcp(FakeServer([declared, silent]), registry=reg))
+    described = {t["name"]: t for t in tools_for_llm(reg)}
+    assert described["a"]["returns"] == returns and "returns" not in described["b"]
