@@ -1,0 +1,10 @@
+# The code map covers source code only; see AGENTS.md
+tests/
+test_*.py
+*.md
+*.json
+*.yml
+*.yaml
+*.html
+*.lock
+dist/
