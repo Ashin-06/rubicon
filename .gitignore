@@ -24,3 +24,6 @@ Thumbs.db
 .coverage.*
 htmlcov/
 .benchmarks/
+
+# Code map for AI agents (see AGENTS.md)
+graphify-out/
